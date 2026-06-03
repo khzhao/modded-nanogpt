@@ -30,6 +30,7 @@ torch.empty(
 import torch._dynamo as dynamo
 import torch.distributed as dist
 import torch.nn.functional as F
+import wandb
 
 # torch._inductor.config.coordinate_descent_tuning = True # we have banned this flag for new records because it causes compilation to take 30min
 from kernels import get_kernel
@@ -361,6 +362,8 @@ class ParamConfig:
     chunk_size: int | None = None
     momentum: float | None = None
     beta2: float | None = None
+    impulse_half_life: float | None = None
+    impulse_mix: float | None = None
     per_matrix_lr_mul: list[float] | None = None
 
 
@@ -454,6 +457,8 @@ class NorMuonAndAdam:
         self._eff_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._eff_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._momentum_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        self._impulse_decay_t = torch.tensor(1.0, dtype=torch.float32, device="cpu")
+        self._impulse_mix_t = torch.tensor(1.0, dtype=torch.float32, device="cpu")
 
         # Track async operations
         self._reduce_futures: dict[nn.Parameter, tuple] = {}
@@ -528,6 +533,8 @@ class NorMuonAndAdam:
                 chunk_size=chunk_size,
                 momentum=self.normuon_defaults["momentum"],
                 beta2=self.normuon_defaults["beta2"],
+                impulse_half_life=self.normuon_defaults.get("impulse_half_life"),
+                impulse_mix=self.normuon_defaults.get("impulse_mix", 1.0),
                 per_matrix_lr_mul=per_matrix_lr_mul,
             )
         else:
@@ -574,6 +581,10 @@ class NorMuonAndAdam:
                     second_momentum_buffer=second_momentum_buffer,
                     mantissa=mantissa,
                 )
+                if p_cfg.impulse_half_life is not None:
+                    self.param_states[param]["impulse_mag"] = torch.zeros(
+                        chunk_shape, dtype=torch.bfloat16, device=param.device
+                    )
 
     # -----------------------------------
     # Reduce/Gather operations
@@ -646,6 +657,8 @@ class NorMuonAndAdam:
                 p_state["momentum_buffer"].zero_()
                 p_state["mantissa"].zero_()
                 p_state["second_momentum_buffer"].zero_()
+                if "impulse_mag" in p_state:
+                    p_state["impulse_mag"].zero_()
 
     def copy_lm_state_to_embed(self):
         """
@@ -877,6 +890,13 @@ class NorMuonAndAdam:
             split_baddbmm=is_large_matrix,
         )
 
+        if p_cfg.impulse_half_life is not None:
+            self._impulse_decay_t.fill_(0.5 ** (1.0 / p_cfg.impulse_half_life))
+            self._impulse_mix_t.fill_(p_cfg.impulse_mix)
+            v_chunk = NorMuonAndAdam._apply_impulse_decay(
+                v_chunk, p_state["impulse_mag"], self._impulse_decay_t, self._impulse_mix_t
+            )
+
         # Variance reduction
         red_dim = -1 if chunk_shape[-2] >= chunk_shape[-1] else -2
         v_chunk = NorMuonAndAdam._apply_normuon_variance_reduction(
@@ -923,6 +943,16 @@ class NorMuonAndAdam:
         p_precise.copy_(p_precise - (p_precise * mask * wd_factor * lr_factor) - (grad * lr_factor))
         p.copy_((p_precise_raw >> 16).to(torch.uint16))
         mantissa.copy_(p_precise_raw.to(torch.uint16))
+
+    @staticmethod
+    @torch.compile(dynamic=False, fullgraph=True)
+    def _apply_impulse_decay(v_chunk, impulse_mag, impulse_decay_t, impulse_mix_t):
+        """ImpulseDecay over the dense polar factor using a magnitude envelope."""
+        decay = impulse_decay_t.to(impulse_mag.dtype)
+        impulse_mag.mul_(decay)
+        impulse_mag.copy_(torch.maximum(impulse_mag, v_chunk.abs().to(impulse_mag.dtype)))
+        impulse_update = v_chunk.sign().mul(impulse_mag.type_as(v_chunk))
+        return v_chunk.lerp(impulse_update, impulse_mix_t.to(v_chunk.dtype))
 
     @staticmethod
     @torch.compile(dynamic=False, fullgraph=True)
@@ -1654,6 +1684,19 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
 # -----------------------------------------------------------------------------
 # Training Management
 
+def env_float(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    return default if value is None else float(value)
+
+def env_optional_float(name: str, default: float | None) -> float | None:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    value = value.strip().lower()
+    if value in {"", "none", "null", "off", "false", "disabled"}:
+        return None
+    return float(value)
+
 @dataclass(slots=True)
 class Hyperparameters:
     # data
@@ -1667,7 +1710,12 @@ class Hyperparameters:
     num_scheduled_iterations: int = 1375  # number of steps to complete lr and ws schedule
     num_extension_iterations: int = 10  # number of steps to continue training at final lr and ws
     # evaluation and logging
-    run_id: str = f"{uuid.uuid4()}"
+    run_id: str = os.environ.get("RUN_ID", f"{uuid.uuid4()}")
+    wandb_project: str = os.environ.get("WANDB_PROJECT", "nanogpt")
+    wandb_entity: str | None = os.environ.get("WANDB_ENTITY") or None
+    seed: int = int(os.environ.get("SEED", "0"))
+    impulse_half_life: float | None = env_optional_float("IMPULSE_HALF_LIFE", 14.0)
+    impulse_mix: float = env_float("IMPULSE_MIX", 1.0)
     # Descriptive run_id for this iteration:
     #   - explicit sparse connectivity refactor (no generic loop)
     #   - (1 + m_r9) * x self-reference fuse on layer 9
@@ -1679,6 +1727,10 @@ class Hyperparameters:
     bigram_vocab_size: int = 50304 * 5
 
 args = Hyperparameters()
+assert args.impulse_half_life is None or args.impulse_half_life > 0
+assert 0.0 <= args.impulse_mix <= 1.0
+torch.manual_seed(args.seed)
+np.random.seed(args.seed)
 
 @dataclass(slots=True)
 class TrainingStage:
@@ -1843,6 +1895,8 @@ class TrainingManager():
             lr=0.023,
             momentum=0.95,
             beta2=0.9,
+            impulse_half_life=args.impulse_half_life,  # 14 roughly matches the decay scale of momentum=0.95
+            impulse_mix=args.impulse_mix,
             weight_decay=1.2,
         )
 
@@ -1979,6 +2033,8 @@ if master_process:
     os.makedirs("logs", exist_ok=True)
     logfile = f"logs/{run_id}.txt"
     print(logfile)
+
+wandb_run = None
 def print0(s, console=False):
     if master_process:
         with open(logfile, "a") as f:
@@ -1993,6 +2049,32 @@ print0("="*100)
 print0(f"Running Python {sys.version}")
 print0(f"Running PyTorch {torch.version.__version__} compiled for CUDA {torch.version.cuda}")
 print0(f"Running Triton version {triton.__version__}")
+print0(f"Run ID: {args.run_id}")
+print0(f"Seed: {args.seed}")
+print0(f"ImpulseDecay config: half_life={args.impulse_half_life} mix={args.impulse_mix}")
+
+if master_process:
+    wandb_run = wandb.init(
+        project=args.wandb_project,
+        entity=args.wandb_entity,
+        name=args.run_id,
+        id=args.run_id,
+        resume="allow",
+        config={
+            "run_id": args.run_id,
+            "world_size": world_size,
+            "grad_accum_steps": grad_accum_steps,
+            "val_tokens": args.val_tokens,
+            "val_batch_size": args.val_batch_size,
+            "num_scheduled_iterations": args.num_scheduled_iterations,
+            "num_extension_iterations": args.num_extension_iterations,
+            "seed": args.seed,
+            "impulse_half_life": args.impulse_half_life,
+            "impulse_mix": args.impulse_mix,
+            "train_files": args.train_files,
+            "val_files": args.val_files,
+        },
+    )
 
 def nvidia_smi():
     import subprocess  # avoid top level import
@@ -2099,6 +2181,12 @@ for step in range(train_steps + 1):
         del val_loader
         dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
         print0(f"step:{step}/{train_steps} val_loss:{val_loss:.4f} train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/max(step, 1):.2f}ms", console=True)
+        if master_process and wandb_run is not None:
+            wandb_run.log({
+                "val/loss": float(val_loss.item()),
+                "train/time_ms": training_time_ms,
+                "train/step_avg_ms": training_time_ms / max(step, 1),
+            }, step=step)
         model.train()
         # start the clock again
         torch.cuda.synchronize()
@@ -2125,6 +2213,11 @@ for step in range(train_steps + 1):
     # logging
     approx_training_time_ms = training_time_ms + 1000 * (time.perf_counter() - t0)
     print0(f"step:{step+1}/{train_steps} train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms/(step + 1):.2f}ms", console=True)
+    if master_process and wandb_run is not None:
+        wandb_run.log({
+            "train/time_ms": approx_training_time_ms,
+            "train/step_avg_ms": approx_training_time_ms / (step + 1),
+        }, step=step + 1)
 
 if args.run_evals:
     model.eval()
@@ -2137,4 +2230,10 @@ if args.run_evals:
 
 print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
        f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
+if master_process and wandb_run is not None:
+    wandb_run.log({
+        "memory/peak_allocated_mib": torch.cuda.max_memory_allocated() // 1024 // 1024,
+        "memory/peak_reserved_mib": torch.cuda.max_memory_reserved() // 1024 // 1024,
+    }, step=train_steps)
+    wandb_run.finish()
 dist.destroy_process_group()
