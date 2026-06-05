@@ -1,0 +1,28 @@
+[dependency-groups]
+default = [
+    "datasets",
+    "flash-attn-4[cu13]>=4.0.0b16",
+    "huggingface-hub",
+    "kernels",
+    "numpy",
+    "setuptools",
+    "tiktoken",
+    "torch==2.10.0+cu130",
+    "tqdm",
+    "typing-extensions==4.15.0",
+    "wandb>=0.27.1",
+]
+figures = [
+    "matplotlib",
+]
+
+[tool.uv]
+default-groups = ["default"]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
