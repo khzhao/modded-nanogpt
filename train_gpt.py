@@ -14,7 +14,7 @@ import math
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from itertools import accumulate, pairwise
 from pathlib import Path
 import gc
@@ -1986,6 +1986,53 @@ def print0(s, console=False):
                 print(s)
             print(s, file=f)
 
+def env_flag(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.lower() in {"1", "true", "yes", "y", "on"}
+
+def wandb_config():
+    config = {}
+    for key in dir(args):
+        if key.startswith("_"):
+            continue
+        value = getattr(args, key)
+        if callable(value):
+            continue
+        config[key] = value if isinstance(value, (str, int, float, bool, type(None))) else str(value)
+    config.update(
+        world_size=world_size,
+        grad_accum_steps=grad_accum_steps,
+        training_stages=[asdict(stage) for stage in TRAINING_STAGES],
+    )
+    return config
+
+wandb_run = None
+if master_process and env_flag("WANDB_LOG"):
+    try:
+        import wandb
+    except ImportError as exc:
+        raise RuntimeError("WANDB_LOG=1 was set, but wandb is not installed. Run `uv sync` first.") from exc
+
+    wandb_run = wandb.init(
+        project=os.environ.get("WANDB_PROJECT", "modded-nanogpt"),
+        entity=os.environ.get("WANDB_ENTITY") or None,
+        name=os.environ.get("WANDB_RUN_NAME", args.run_id),
+        id=os.environ.get("WANDB_RUN_ID", args.run_id),
+        config=wandb_config(),
+    )
+    wandb_run.define_metric("train/step")
+    wandb_run.define_metric("*", step_metric="train/step")
+
+def wandb_log(metrics: dict, step: int):
+    if wandb_run is not None:
+        wandb_run.log({"train/step": step, **metrics}, step=step)
+
+def wandb_finish():
+    if wandb_run is not None:
+        wandb_run.finish()
+
 # begin by printing this file (the Python code)
 print0(code)
 print0("="*100)
@@ -2099,6 +2146,15 @@ for step in range(train_steps + 1):
         del val_loader
         dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
         print0(f"step:{step}/{train_steps} val_loss:{val_loss:.4f} train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/max(step, 1):.2f}ms", console=True)
+        if master_process:
+            wandb_log(
+                {
+                    "val/loss": val_loss.item(),
+                    "train/time_ms": training_time_ms,
+                    "train/step_avg_ms": training_time_ms / max(step, 1),
+                },
+                step=step,
+            )
         model.train()
         # start the clock again
         torch.cuda.synchronize()
@@ -2125,6 +2181,14 @@ for step in range(train_steps + 1):
     # logging
     approx_training_time_ms = training_time_ms + 1000 * (time.perf_counter() - t0)
     print0(f"step:{step+1}/{train_steps} train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms/(step + 1):.2f}ms", console=True)
+    if master_process:
+        wandb_log(
+            {
+                "train/time_ms": approx_training_time_ms,
+                "train/step_avg_ms": approx_training_time_ms / (step + 1),
+            },
+            step=step + 1,
+        )
 
 if args.run_evals:
     model.eval()
@@ -2135,6 +2199,17 @@ if args.run_evals:
                        get_bigram_hash=get_bigram_hash, 
                        print0=print0)
 
-print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
-       f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
+peak_memory_allocated_mib = torch.cuda.max_memory_allocated() // 1024 // 1024
+peak_memory_reserved_mib = torch.cuda.max_memory_reserved() // 1024 // 1024
+print0(f"peak memory allocated: {peak_memory_allocated_mib} MiB "
+       f"reserved: {peak_memory_reserved_mib} MiB", console=True)
+if master_process:
+    wandb_log(
+        {
+            "memory/peak_allocated_mib": peak_memory_allocated_mib,
+            "memory/peak_reserved_mib": peak_memory_reserved_mib,
+        },
+        step=train_steps,
+    )
+wandb_finish()
 dist.destroy_process_group()
